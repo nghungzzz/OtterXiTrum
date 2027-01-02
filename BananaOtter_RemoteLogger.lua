@@ -7,7 +7,7 @@ local UIS = game:GetService("UserInputService")
 local RS = game:GetService("ReplicatedStorage")
 local player = Players.LocalPlayer
 local pg = player:WaitForChild("PlayerGui")
-local state = { entries = {}, byKey = {}, paused = false, dirty = true }
+local state = { entries = {}, byKey = {} }
 G.BO_Log2 = state
 local MAX = 6000
 
@@ -54,19 +54,21 @@ end
 
 -- kind: gui | nhan | ui | vat | doi
 local function add(kind, title, detail, key)
-    if state.paused then return end
+    local sec = state.action
+    if not sec then return end
+    if key then key = sec .. key end
     title = clean(title)
     local old = key and state.byKey[key]
-    if old then old.n = old.n + 1 state.new = true return end
-    local e = { kind = kind, title = title, n = 1, time = os.date("%H:%M:%S"),
+    if old then old.n = old.n + 1 return end
+    local e = { sec = sec, kind = kind, title = title, n = 1, time = os.date("%H:%M:%S"),
         detail = clean((detail or "") .. "\ntôi ở " .. where()) }
     state.entries[#state.entries + 1] = e
     if key then state.byKey[key] = e end
     if #state.entries > MAX then table.remove(state.entries, 1) end
-    state.new = true
 end
 
 local function remote(kind, r, method, args)
+    if not state.action then return end
     local full = r:GetFullName()
     if string.find(string.lower(full), "chat", 1, true) then return end
     local parts = {}
@@ -83,7 +85,7 @@ if not G.BO_Hooked2 and hookmetamethod and getnamecallmethod and newcclosure the
     local old
     old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
         local m = getnamecallmethod()
-        if (m == "FireServer" or m == "InvokeServer") and not (checkcaller and checkcaller()) then
+        if (m == "FireServer" or m == "InvokeServer") and G.BO_Log2.action and not (checkcaller and checkcaller()) then
             task.defer(G.BO_Log2.remote, "gui", self, m, table.pack(...))
         end
         return old(self, ...)
@@ -118,6 +120,7 @@ local function watchGui(o)
         end)
     end
     if o:IsA("TextLabel") then
+        if not state.action then return end
         task.delay(0.3, function()
             if o.Parent and o.Text ~= "" and not tonumber(o.Text) then
                 add("ui", "CHỮ " .. o.Text, o:GetFullName(), "txt" .. o.Text)
@@ -127,7 +130,7 @@ local function watchGui(o)
 end
 
 workspace.DescendantAdded:Connect(function(o)
-    if o:IsA("Model") or o:IsA("ProximityPrompt") then
+    if state.action and (o:IsA("Model") or o:IsA("ProximityPrompt")) then
         task.defer(function()
             if not o.Parent then return end
             local pos = o:IsA("Model") and tostring(o:GetPivot().Position) or ""
@@ -161,8 +164,6 @@ if player.Character then task.spawn(watchCharacter, player.Character) end
 player.CharacterAdded:Connect(watchCharacter)
 
 local function fullScan()
-    local wasPaused = state.paused
-    state.paused = false
     for i, o in ipairs(game:GetDescendants()) do
         if i % 3000 == 0 then task.wait() end
         pcall(function()
@@ -183,7 +184,6 @@ local function fullScan()
             end
         end)
     end
-    state.paused = wasPaused
 end
 
 local LogoAsset = nil
@@ -466,27 +466,84 @@ end
         TextXAlignment = Enum.TextXAlignment.Left, Text = "" })
 
     local search = new("TextBox", main, { Position = UDim2.fromOffset(10, 40), Size = UDim2.new(1, -20, 0, 30),
-        BackgroundColor3 = CARD, Text = "", PlaceholderText = "🔍  Tìm remote, chữ, vật thể...",
+        BackgroundColor3 = CARD, Text = "", PlaceholderText = "🔍  Tìm mục...",
         PlaceholderColor3 = GREY, TextColor3 = WHITE, Font = Enum.Font.Gotham, TextSize = 13, ClearTextOnFocus = false })
     round(search, 8)
 
-    local filter, opened, limit = nil, nil, 50
+    local SECTIONS = {
+        "🎁 Festival Gacha", "🍎 Devil Fruit Gacha", "🎄 Đập hộp quà", "🎅 Giao quà ống khói", "👹 Krampus / Elf",
+        "🌲 Quà cây thông", "🐉 Leviathan", "🦈 Sea Event", "⛵ Mua & lái thuyền", "🏝️ Mirage", "🌋 Đảo Tiền Sử",
+        "🦊 Kitsune", "⚔️ Cày cấp", "📜 Nhiệm vụ", "👑 Đánh boss", "🌀 Raid", "🏭 Factory", "🏴 Pirate Raid",
+        "🧬 Race V2 / V3", "🌕 Race V4", "🥋 Dojo / Dragon", "🗝️ Nhiệm vụ ẩn", "🛒 Shop / Võ / Kiếm",
+        "🎨 Màu Haki", "📦 Nhặt & cất trái", "💰 Rương", "✨ Mastery / Skill", "🌐 Dịch chuyển", "🎣 Câu cá",
+        "🎟️ Code", "❓ Việc khác",
+    }
+    local current = nil -- mục đang chọn (chép / lưu / xoá theo mục này)
+
     local function matches(e)
-        if filter and e.kind ~= filter then return false end
-        local q = string.lower(search.Text)
-        return q == "" or string.find(string.lower(e.title .. " " .. e.detail), q, 1, true) ~= nil
+        if current and e.sec ~= current then return false end
+        return true
     end
-    local function line(e)
-        return "[" .. e.time .. "] [" .. e.kind .. "] " .. e.title .. (e.n > 1 and "  x" .. e.n or "") .. "\n    " .. e.detail:gsub("\n", "\n    ")
-    end
-    local function export() -- đúng những gì đang lọc
-        local out = { "PlaceId " .. game.PlaceId }
+    local function export()
+        local out = { "PlaceId " .. game.PlaceId .. " | " .. (current or "Tất cả mục") }
         for _, e in ipairs(state.entries) do
-            if matches(e) then out[#out + 1] = line(e) end
+            if matches(e) then
+                out[#out + 1] = "[" .. e.time .. "] [" .. e.sec .. "] [" .. e.kind .. "] " .. e.title
+                    .. (e.n > 1 and "  x" .. e.n or "") .. "\n    " .. (string.gsub(e.detail, "\n", "\n    "))
+            end
         end
         return table.concat(out, "\n"), #out - 1
     end
     local function say(t) info.Text = t state.holdInfo = os.clock() + 3 end
+
+    local list = new("ScrollingFrame", main, { Position = UDim2.fromOffset(10, 78), Size = UDim2.new(1, -20, 1, -102),
+        BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = GOLD,
+        CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y })
+    local layout
+    local render
+
+    local function button(text, order, color, textColor)
+        local b = new("TextButton", list, { LayoutOrder = order, Size = UDim2.new(1, -8, 0, 28), BackgroundColor3 = color or CARD,
+            Text = text, TextColor3 = textColor or WHITE, Font = Enum.Font.GothamMedium, TextSize = 11,
+            TextTruncate = Enum.TextTruncate.AtEnd })
+        round(b, 7)
+        return b
+    end
+
+    local function stop()
+        if state.action then say("Đã dừng ghi: " .. state.action) end
+        state.action = nil
+    end
+
+    -- chỉ vẽ khi người dùng bấm, không vẽ theo log nên không giật
+    render = function()
+        for _, c in ipairs(list:GetChildren()) do c:Destroy() end
+        local q = string.lower(search.Text)
+        do
+            layout = new("UIGridLayout", list, { CellSize = UDim2.new(0.333, -7, 0, 30), CellPadding = UDim2.fromOffset(6, 6),
+                SortOrder = Enum.SortOrder.LayoutOrder })
+            local count = {}
+            for _, e in ipairs(state.entries) do count[e.sec] = (count[e.sec] or 0) + 1 end
+            for i, name in ipairs(SECTIONS) do
+                if q == "" or string.find(string.lower(name), q, 1, true) then
+                    local on = state.action == name
+                    local b = button(name .. (count[name] and "  (" .. count[name] .. ")" or ""), i,
+                        on and GOLD or CARD, on and BG or WHITE)
+                    b.MouseButton1Click:Connect(function()
+                        current = name
+                        if state.action == name then -- bấm lần nữa: dừng ghi
+                            stop()
+                        else
+                            state.action = name
+                            say("Đang ghi: " .. name .. " • bấm lại để dừng")
+                        end
+                        render()
+                    end)
+                end
+            end
+        end
+    end
+    search.FocusLost:Connect(function() render() end)
 
     local x = -10
     local function icon(emoji, fn)
@@ -498,85 +555,44 @@ end
         return b
     end
     icon("✖️", function() main.Visible = false end)
-    icon("🗑️", function() state.entries, state.byKey, opened, state.dirty = {}, {}, nil, true end)
+    icon("🗑️", function()
+        stop()
+        local keep = {}
+        for _, e in ipairs(state.entries) do
+            if current and e.sec ~= current then keep[#keep + 1] = e end
+        end
+        state.entries, state.byKey = keep, {}
+        render()
+    end)
     icon("💾", function()
         if not writefile then return say("Executor không ghi được file") end
         local text, n = export()
         local name = "BananaOtter_Remote_" .. os.date("%Y%m%d_%H%M%S") .. ".txt"
         local ok = pcall(writefile, name, text)
-        say(ok and ("Đã tải " .. n .. " mục → " .. name) or "Không lưu được file")
+        say(ok and ("Đã tải " .. n .. " dòng → " .. name) or "Không lưu được file")
     end)
     icon("📋", function()
         if not setclipboard then return say("Executor không sao chép được") end
         local text, n = export()
         setclipboard(text)
-        say("Đã sao chép " .. n .. " mục")
+        say("Đã sao chép " .. n .. " dòng")
     end)
-    icon("📡", function() say("Đang quét toàn game...") task.spawn(function() fullScan() say("Đã quét xong") end) end)
-    icon("⏸️", function(b)
-        state.paused = not state.paused
-        b.Text = state.paused and "▶️" or "⏸️"
-        say(state.paused and "Đã tạm dừng" or "Đang ghi")
-    end)
-
-    local chips = {}
-    for i, c in ipairs({ { "Tất cả" }, { "📤 Gửi", "gui" }, { "📥 Nhận", "nhan" }, { "🖱️ UI", "ui" },
-        { "📦 Vật thể", "vat" }, { "🔁 Thay đổi", "doi" } }) do
-        local b = new("TextButton", main, { Position = UDim2.fromOffset(10 + (i - 1) * 74, 76), Size = UDim2.fromOffset(70, 24),
-            BackgroundColor3 = i == 1 and GOLD or CARD, TextColor3 = i == 1 and BG or WHITE, Text = c[1],
-            Font = Enum.Font.GothamMedium, TextSize = 11 })
-        round(b, 12)
-        chips[#chips + 1] = b
-        b.MouseButton1Click:Connect(function()
-            filter, limit, state.dirty = c[2], 50, true
-            for _, o in ipairs(chips) do
-                o.BackgroundColor3, o.TextColor3 = o == b and GOLD or CARD, o == b and BG or WHITE
-            end
+    icon("📡", function()
+        stop()
+        current = "📡 Quét toàn game"
+        say("Đang quét toàn game...")
+        task.spawn(function()
+            state.action = current
+            fullScan()
+            state.action = nil
+            render()
+            say("Đã quét xong • " .. #state.entries .. " dòng")
         end)
-    end
-
-    local list = new("ScrollingFrame", main, { Position = UDim2.fromOffset(10, 106), Size = UDim2.new(1, -20, 1, -130),
-        BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = GOLD,
-        CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y })
-    new("UIListLayout", list, { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder })
-
-    local function render()
-        for _, c in ipairs(list:GetChildren()) do
-            if c:IsA("GuiObject") then c:Destroy() end
-        end
-        local shown = 0
-        local function row(text, h, color, order)
-            local b = new("TextButton", list, { LayoutOrder = order, Size = UDim2.new(1, -8, 0, h), BackgroundColor3 = CARD,
-                Text = text, TextColor3 = color, Font = Enum.Font.Code, TextSize = 11, TextWrapped = true,
-                TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd })
-            round(b, 7)
-            new("UIPadding", b, { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
-            return b
-        end
-        for i = #state.entries, 1, -1 do -- mới nhất ở trên
-            local e = state.entries[i]
-            if matches(e) then
-                if shown >= limit then
-                    row("⬇️ Xem thêm", 28, GOLD, shown * 2 + 2).MouseButton1Click:Connect(function()
-                        limit, state.dirty = limit + 50, true
-                    end)
-                    break
-                end
-                shown = shown + 1
-                row(e.time .. "  " .. e.title .. (e.n > 1 and "  ×" .. e.n or ""), 28, WHITE, shown * 2)
-                    .MouseButton1Click:Connect(function()
-                        opened, state.dirty = opened ~= e and e or nil, true
-                    end)
-                if opened == e then
-                    row("📋 chạm để chép\n" .. string.sub(e.detail, 1, 900), 110, GOLD, shown * 2 + 1)
-                        .MouseButton1Click:Connect(function()
-                            if setclipboard then setclipboard(e.detail) say("Đã sao chép mục này") end
-                        end)
-                end
-            end
-        end
-    end
-    search:GetPropertyChangedSignal("Text"):Connect(function() limit, state.dirty = 50, true end)
+    end)
+    icon("⏹️", function()
+        stop()
+        render()
+    end)
 
     local drag, from, start
     title.InputBegan:Connect(function(i)
@@ -598,18 +614,14 @@ end
     pg.DescendantAdded:Connect(watchGui)
 
     task.spawn(function() tryLoadLogo() end)
+    render()
     task.spawn(function()
         while gui.Parent do
-            -- đang mở xem một mục thì không vẽ lại, để bấm không bị trượt
-            if (state.dirty or (state.new and not opened)) and main.Visible then
-                state.dirty, state.new = false, false
-                local ok, err = pcall(render)
-                if not ok then warn("[Logger] " .. tostring(err)) end
+            if os.clock() > (state.holdInfo or 0) then -- chỉ cập nhật một dòng chữ
+                info.Text = (G.BO_Hooked2 and "" or "Executor không bắt được lệnh gửi • ")
+                    .. (state.action and ("🔴 Đang ghi " .. state.action) or "Chưa ghi, chọn một mục") .. " • " .. #state.entries .. " dòng"
             end
-            if os.clock() > (state.holdInfo or 0) then
-                info.Text = (G.BO_Hooked2 and "" or "Executor không bắt được lệnh gửi • ") .. #state.entries .. " mục • kéo tiêu đề để di chuyển"
-            end
-            task.wait(0.5)
+            task.wait(1)
         end
     end)
 end)()
